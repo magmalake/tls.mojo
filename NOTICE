@@ -1,0 +1,13 @@
+tls.mojo
+Copyright 2026 Marius Seritan
+
+This software is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+It began as the TLS module of evloop.mojo
+(https://github.com/magmalake/evloop.mojo), by the same author.
+
+This repository contains no OpenSSL source code or binaries. The software
+loads the OpenSSL libraries (https://www.openssl.org) at run time; they are
+installed separately and are licensed by the OpenSSL Project Authors under the
+Apache License, Version 2.0.
