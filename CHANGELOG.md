@@ -7,6 +7,8 @@
   server's early answer to a large upload.
 - `write` takes up to 64 KB in one call and sends it with one system call. It
   made one for each 16 KB, which was slower.
+- Received bytes go to OpenSSL without a copy, and up to 66 KB at a time once
+  data arrives that fast.
 
 ## 0.2.0 (2026-12-30)
 

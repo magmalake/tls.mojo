@@ -140,6 +140,7 @@ struct OpenSsl(Movable):
     var SSL_new: def(CPtr) thin abi("C") -> CPtr
     var SSL_free: def(CPtr) thin abi("C") -> None
     var SSL_set_bio: def(CPtr, CPtr, CPtr) thin abi("C") -> None
+    var SSL_set0_rbio: def(CPtr, CPtr) thin abi("C") -> None
     var SSL_ctrl: def(CPtr, c_int, Int, CPtr) thin abi("C") -> Int
     var SSL_set1_host: def(CPtr, CPtr) thin abi("C") -> c_int
     var SSL_set_hostflags: def(CPtr, UInt32) thin abi("C") -> None
@@ -164,6 +165,7 @@ struct OpenSsl(Movable):
     var ERR_clear_error: def() thin abi("C") -> None
     var BIO_s_mem: def() thin abi("C") -> CPtr
     var BIO_new: def(CPtr) thin abi("C") -> CPtr
+    var BIO_new_mem_buf: def(CPtr, c_int) thin abi("C") -> CPtr
     var BIO_free: def(CPtr) thin abi("C") -> c_int
     var BIO_read: def(CPtr, CPtr, c_int) thin abi("C") -> c_int
     var BIO_write: def(CPtr, CPtr, c_int) thin abi("C") -> c_int
@@ -232,6 +234,9 @@ struct OpenSsl(Movable):
         self.SSL_new = _sym[type_of(self.SSL_new)](s, "SSL_new")
         self.SSL_free = _sym[type_of(self.SSL_free)](s, "SSL_free")
         self.SSL_set_bio = _sym[type_of(self.SSL_set_bio)](s, "SSL_set_bio")
+        self.SSL_set0_rbio = _sym[type_of(self.SSL_set0_rbio)](
+            s, "SSL_set0_rbio"
+        )
         self.SSL_ctrl = _sym[type_of(self.SSL_ctrl)](s, "SSL_ctrl")
         self.SSL_set1_host = _sym[type_of(self.SSL_set1_host)](
             s, "SSL_set1_host"
@@ -292,6 +297,9 @@ struct OpenSsl(Movable):
         )
         self.BIO_s_mem = _sym[type_of(self.BIO_s_mem)](c, "BIO_s_mem")
         self.BIO_new = _sym[type_of(self.BIO_new)](c, "BIO_new")
+        self.BIO_new_mem_buf = _sym[type_of(self.BIO_new_mem_buf)](
+            c, "BIO_new_mem_buf"
+        )
         self.BIO_free = _sym[type_of(self.BIO_free)](c, "BIO_free")
         self.BIO_read = _sym[type_of(self.BIO_read)](c, "BIO_read")
         self.BIO_write = _sym[type_of(self.BIO_write)](c, "BIO_write")

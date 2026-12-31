@@ -22,7 +22,10 @@ comptime _MAX_IO = 1 << 30
 
 
 comptime _RECEIVE = 16384 + 512
-"""Bytes to ask the socket for at a time: about one full TLS record."""
+"""Bytes to ask the socket for at first: about one full TLS record."""
+
+comptime _RECEIVE_BULK = 4 * _RECEIVE
+"""And once it has filled that, for fewer system calls."""
 
 comptime _SEND_BATCH = 4 * 16384
 """How much one `write` encrypts before sending. OpenSSL makes records of at
@@ -64,7 +67,10 @@ struct TlsSession(Movable):
     var _fd: c_int
     """-1 for a memory session."""
     var _in: List[UInt8]
-    """Where `_receive` reads to; empty for a memory session."""
+    """What `_receive` read last, which `_rbio` then reads from; empty for a
+    memory session."""
+    var _bulk: Bool
+    """The socket filled `_in` last time."""
     var _sent: Int
     """How much of `_wbio` the socket has taken."""
     var _taken: Int
@@ -156,6 +162,7 @@ struct TlsSession(Movable):
         self._wbio = 0
         self._fd = -1
         self._in = List[UInt8]()
+        self._bulk = False
         self._sent = 0
         self._taken = 0
         self._closing = False
@@ -406,9 +413,12 @@ struct TlsSession(Movable):
         if self._fd < 0:
             return 0
         ref lib = self._ctx[].lib
+        var size = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_INFO, 0, 0)
+        if size == 0:
+            return 0
         # On the heap for the same reason as in `alpn`.
         var at: List[Int] = [0]
-        var size = lib.BIO_ctrl(
+        _ = lib.BIO_ctrl(
             self._wbio, ossl.BIO_CTRL_INFO, 0, Int(at.unsafe_ptr())
         )
         var data = at[0]
@@ -428,19 +438,23 @@ struct TlsSession(Movable):
                     continue
                 return e.value
             self._sent += Int(n)
-        if size > 0:
-            _ = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_RESET, 0, 0)
-            self._sent = 0
+        _ = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_RESET, 0, 0)
+        self._sent = 0
         return 0
 
     def _receive(mut self, op: StaticString) raises -> Bool:
-        """Pass on what the socket has; `False` when it has nothing yet."""
+        """Pass on what the socket has; `False` when it has nothing yet.
+
+        Only for when OpenSSL wants to read: it has emptied `_rbio` then, so
+        `_in` is free to use again."""
         while True:
+            if self._bulk and len(self._in) < _RECEIVE_BULK:
+                self._in = List[UInt8](length=_RECEIVE_BULK, fill=0)
             var n = libc.recv(
                 self._fd, self._in.unsafe_ptr(), c_size_t(len(self._in)), 0
             )
             if n > 0:
-                self._feed(Int(self._in.unsafe_ptr()), Int(n))
+                self._read_from_in(c_int(n))
                 return True
             if n == 0:
                 self._feed_eof()
@@ -451,6 +465,19 @@ struct TlsSession(Movable):
             if e != ErrNo.EINTR:
                 self._failed = True
                 self._fail(op, e.value)
+
+    def _read_from_in(mut self, n: c_int) raises:
+        """Make the first `n` bytes of `_in` what OpenSSL reads next, without
+        copying them."""
+        ref lib = self._ctx[].lib
+        var bio = lib.BIO_new_mem_buf(Int(self._in.unsafe_ptr()), n)
+        if bio == 0:
+            raise Error("tls: BIO_new_mem_buf failed: " + lib.errors())
+        # When it is empty: "try again", not the end of the connection.
+        _ = lib.BIO_ctrl(bio, ossl.BIO_C_SET_BUF_MEM_EOF_RETURN, -1, 0)
+        lib.SSL_set0_rbio(self._ssl, bio)  # frees the previous one
+        self._rbio = bio
+        self._bulk = Int(n) == len(self._in)
 
     def _wait(mut self, op: StaticString, rc: c_int) raises -> Int:
         """After a call that returned `rc`: 0 to make it again now, else what
