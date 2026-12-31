@@ -1,7 +1,10 @@
 """One TLS connection: `TlsSession`."""
 
-from std.ffi import c_int, external_call
+from std.ffi import ErrNo, c_int, c_size_t, get_errno
 from std.memory import ArcPointer, Pointer
+from std.sys.info import CompilationTarget
+
+import libc
 
 from . import _openssl as ossl
 from ._openssl import c_string
@@ -18,24 +21,12 @@ comptime _MAX_IO = 1 << 30
 """OpenSSL takes lengths as a C int."""
 
 
-def ignore_sigpipe():
-    """Make writing to a closed socket an error instead of a fatal signal.
+comptime _RECEIVE = 16384 + 512
+"""Bytes to ask the socket for at a time: about one full TLS record."""
 
-    OpenSSL writes to sockets with `write(2)`, which sends the process
-    `SIGPIPE` when the peer is gone, and that ends it by default. This changes
-    the setting for the whole process, so it is yours to call, once, at the
-    start. Sessions that work in memory don't need it.
-    """
-    comptime SIGPIPE: c_int = 13
-    # SIG_IGN is the address 1. It is passed as a function pointer because a
-    # program can declare `signal` only one way, and that is how libc.mojo does.
-    var ignore = 1
-    _ = external_call["signal", Int](
-        SIGPIPE,
-        Pointer(to=ignore).unsafe_bitcast[
-            def(c_int) thin abi("C") -> None
-        ]()[],
-    )
+comptime _MSG_NOSIGNAL: c_int = 0 if CompilationTarget.is_macos() else 0x4000
+"""Linux: per call, a peer that is gone is an error and not a `SIGPIPE`, which
+would end the process. macOS sets `SO_NOSIGPIPE` on the socket instead."""
 
 
 struct TlsSession(Movable):
@@ -45,15 +36,15 @@ struct TlsSession(Movable):
     socket. Each call either makes progress or returns `TLS_WANT_READ` or
     `TLS_WANT_WRITE`; do what it asks, then make the same call again.
 
-    - **File descriptor** (`fd=`): OpenSSL reads and writes the socket. The
-      session borrows the descriptor and never closes it. Call
-      `ignore_sigpipe` when your program starts: without it, a peer that goes
-      away can end the program, during a read as well as a write.
+    - **File descriptor** (`fd=`): the session reads and writes the socket. It
+      borrows the descriptor and never closes it. A peer that goes away is an
+      error, never a `SIGPIPE`; on macOS that sets `SO_NOSIGPIPE` on the
+      socket.
     - **Memory** (no `fd`): you move the bytes. Pass what you receive to
       `feed`, and send what `take_output` returns after every call, including
       calls that raise, because the alert that tells the peer why is in there.
 
-    OpenSSL can hold decrypted bytes that the descriptor no longer reports as
+    The session can hold bytes that the descriptor no longer reports as
     readable, so call `read` until it returns `TLS_WANT_READ` before waiting.
 
     Use a session from one thread at a time.
@@ -63,7 +54,19 @@ struct TlsSession(Movable):
     var _ssl: Int
     var _rbio: Int
     var _wbio: Int
-    """The memory buffers, owned by `_ssl`; 0 when it uses a descriptor."""
+    """What OpenSSL reads from and writes to: memory buffers owned by `_ssl`.
+    With a descriptor, `_receive` and `_send_pending` move the bytes, because
+    OpenSSL's own socket writes can raise `SIGPIPE`."""
+    var _fd: c_int
+    """-1 for a memory session."""
+    var _in: List[UInt8]
+    """Where `_receive` reads to; empty for a memory session."""
+    var _sent: Int
+    """How much of `_wbio` the socket has taken."""
+    var _taken: Int
+    """Bytes of an unfinished `write`: encrypted, but not all sent."""
+    var _closing: Bool
+    """`close_notify` is written."""
     var _done: Bool
     var _failed: Bool
     """After a fatal error OpenSSL allows no more calls on the connection."""
@@ -144,6 +147,11 @@ struct TlsSession(Movable):
         self._ctx = ctx
         self._rbio = 0
         self._wbio = 0
+        self._fd = -1
+        self._in = List[UInt8]()
+        self._sent = 0
+        self._taken = 0
+        self._closing = False
         self._done = False
         self._failed = False
         ref lib = ctx[].lib
@@ -151,10 +159,6 @@ struct TlsSession(Movable):
         self._ssl = lib.SSL_new(ctx[].ctx)
         if self._ssl == 0:
             raise Error("tls: SSL_new failed: " + lib.errors())
-        if fd:
-            if lib.SSL_set_fd(self._ssl, c_int(fd.value())) != 1:
-                raise Error("tls: SSL_set_fd failed: " + lib.errors())
-            return
         var r = lib.BIO_new(lib.BIO_s_mem())
         var w = lib.BIO_new(lib.BIO_s_mem())
         if r == 0 or w == 0:
@@ -164,6 +168,10 @@ struct TlsSession(Movable):
         lib.SSL_set_bio(self._ssl, r, w)  # `_ssl` owns both from here
         self._rbio = r
         self._wbio = w
+        if case .some(socket) = fd:
+            self._fd = c_int(socket)
+            self._in = List[UInt8](length=_RECEIVE, fill=0)
+            _no_sigpipe(self._fd)
 
     def __deinit__(deinit self):
         if self._ssl != 0:
@@ -180,14 +188,16 @@ struct TlsSession(Movable):
         Raises:
             If it fails, for example because the certificate isn't trusted.
         """
-        if self._done:
-            return 0
         self._begin("handshake")
-        var rc = self._ctx[].lib.SSL_do_handshake(self._ssl)
-        if rc == 1:
-            self._done = True
-            return 0
-        return self._retry("handshake", rc)
+        while not self._done:
+            var rc = self._ctx[].lib.SSL_do_handshake(self._ssl)
+            if rc == 1:
+                self._done = True
+                break
+            var want = self._wait("handshake", rc)
+            if want != 0:
+                return want
+        return 0 if self._flush("handshake") else TLS_WANT_WRITE
 
     def read(mut self, buf: Span[mut=True, UInt8, _]) raises -> Int:
         """Read decrypted bytes into `buf`.
@@ -204,15 +214,23 @@ struct TlsSession(Movable):
         if len(buf) == 0:
             return 0
         self._begin("read")
-        ref lib = self._ctx[].lib
-        var rc = lib.SSL_read(
-            self._ssl, Int(buf.unsafe_ptr()), c_int(min(len(buf), _MAX_IO))
-        )
-        if rc > 0:
-            return Int(rc)
-        if lib.SSL_get_error(self._ssl, rc) == ossl.SSL_ERROR_ZERO_RETURN:
-            return 0
-        return self._retry("read", rc)
+        while True:
+            ref lib = self._ctx[].lib
+            var rc = lib.SSL_read(
+                self._ssl, Int(buf.unsafe_ptr()), c_int(min(len(buf), _MAX_IO))
+            )
+            if rc > 0:
+                self._done = True
+                # Reading can produce a reply, such as a key update's. What
+                # doesn't fit goes out with the next call, and a peer that is
+                # gone shows there.
+                _ = self._send_pending()
+                return Int(rc)
+            if lib.SSL_get_error(self._ssl, rc) == ossl.SSL_ERROR_ZERO_RETURN:
+                return 0
+            var want = self._wait("read", rc)
+            if want != 0:
+                return want
 
     def write(mut self, data: Span[UInt8, _]) raises -> Int:
         """Encrypt and send bytes from `data`, possibly not all of them.
@@ -228,12 +246,28 @@ struct TlsSession(Movable):
         if len(data) == 0:
             return 0
         self._begin("write")
-        var rc = self._ctx[].lib.SSL_write(
-            self._ssl, Int(data.unsafe_ptr()), c_int(min(len(data), _MAX_IO))
-        )
-        if rc > 0:
-            return Int(rc)
-        return self._retry("write", rc)
+        if not self._flush("write"):
+            return TLS_WANT_WRITE
+        while self._taken == 0:
+            var rc = self._ctx[].lib.SSL_write(
+                self._ssl,
+                Int(data.unsafe_ptr()),
+                c_int(min(len(data), _MAX_IO)),
+            )
+            if rc <= 0:
+                var want = self._wait("write", rc)
+                if want != 0:
+                    return want
+                continue
+            self._done = True
+            self._taken = Int(rc)
+            # Report the bytes only once they are with the socket, so that
+            # there is nothing left to flush after the last write.
+            if not self._flush("write"):
+                return TLS_WANT_WRITE
+        var taken = self._taken
+        self._taken = 0
+        return taken
 
     def close(mut self) raises -> Int:
         """Tell the peer that no more data will be sent (`close_notify`).
@@ -249,23 +283,30 @@ struct TlsSession(Movable):
         if self._failed or not self._done:
             return 0
         self._begin("close")
-        var rc = self._ctx[].lib.SSL_shutdown(self._ssl)
-        if rc >= 0:
-            return 0
-        return self._retry("close", rc)
+        if not self._flush("close"):
+            return TLS_WANT_WRITE
+        if not self._closing:
+            var rc = self._ctx[].lib.SSL_shutdown(self._ssl)
+            if rc < 0:
+                return self._retry("close", rc)
+            self._closing = True
+        return 0 if self._flush("close") else TLS_WANT_WRITE
 
     # ── memory sessions ──────────────────────────────────────────────────
 
     def feed(mut self, data: Span[UInt8, _]) raises:
         """Hand over bytes received from the peer (memory sessions only)."""
         self._need_memory("feed")
+        self._feed(Int(data.unsafe_ptr()), len(data))
+
+    def _feed(self, data: Int, size: Int) raises:
         ref lib = self._ctx[].lib
         var at = 0
-        while at < len(data):
+        while at < size:
             var n = lib.BIO_write(
                 self._rbio,
-                Int(data.unsafe_ptr()) + at,
-                c_int(min(len(data) - at, _MAX_IO)),
+                data + at,
+                c_int(min(size - at, _MAX_IO)),
             )
             if n <= 0:
                 raise Error("tls: feed failed: " + lib.errors())
@@ -274,6 +315,9 @@ struct TlsSession(Movable):
     def feed_eof(mut self) raises:
         """Say that the peer closed the transport (memory sessions only)."""
         self._need_memory("feed_eof")
+        self._feed_eof()
+
+    def _feed_eof(self):
         _ = self._ctx[].lib.BIO_ctrl(
             self._rbio, ossl.BIO_C_SET_BUF_MEM_EOF_RETURN, 0, 0
         )
@@ -339,8 +383,92 @@ struct TlsSession(Movable):
 
     # ── internals ────────────────────────────────────────────────────────
 
+    def _send_pending(mut self) -> c_int:
+        """Send what OpenSSL has written, if this session has a socket.
+
+        Returns:
+            0 when all of it is sent, else the `errno` that stopped it.
+        """
+        if self._fd < 0:
+            return 0
+        ref lib = self._ctx[].lib
+        # On the heap for the same reason as in `alpn`.
+        var at: List[Int] = [0]
+        var size = lib.BIO_ctrl(
+            self._wbio, ossl.BIO_CTRL_INFO, 0, Int(at.unsafe_ptr())
+        )
+        var data = at[0]
+        _ = at^
+        while self._sent < size:
+            var n = libc.send(
+                self._fd,
+                Pointer[UInt8, ImmUnsafeUntrackedOrigin](
+                    unsafe_from_address=data + self._sent
+                ),
+                c_size_t(size - self._sent),
+                _MSG_NOSIGNAL,
+            )
+            if n < 0:
+                var e = get_errno()
+                if e == ErrNo.EINTR:
+                    continue
+                return e.value
+            self._sent += Int(n)
+        if size > 0:
+            _ = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_RESET, 0, 0)
+            self._sent = 0
+        return 0
+
+    def _receive(mut self, op: StaticString) raises -> Bool:
+        """Pass on what the socket has; `False` when it has nothing yet."""
+        while True:
+            var n = libc.recv(
+                self._fd, self._in.unsafe_ptr(), c_size_t(len(self._in)), 0
+            )
+            if n > 0:
+                self._feed(Int(self._in.unsafe_ptr()), Int(n))
+                return True
+            if n == 0:
+                self._feed_eof()
+                return True
+            var e = get_errno()
+            if e == ErrNo.EAGAIN:
+                return False
+            if e != ErrNo.EINTR:
+                self._fail(op, e.value)
+
+    def _wait(mut self, op: StaticString, rc: c_int) raises -> Int:
+        """After a call that returned `rc`: 0 to make it again now, else what
+        the caller has to wait for."""
+        var want = self._retry(op, rc)
+        if self._fd < 0 or want != TLS_WANT_READ:
+            return want
+        # First send, on a blocking socket too: during a handshake the peer
+        # won't answer what it hasn't received.
+        if self._done:
+            _ = self._send_pending()  # as in `read`
+        elif not self._flush(op):
+            return TLS_WANT_WRITE
+        return 0 if self._receive(op) else TLS_WANT_READ
+
+    def _fail(mut self, op: StaticString, e: c_int) raises:
+        self._failed = True
+        if e in (ErrNo.EPIPE.value, ErrNo.ECONNRESET.value):
+            raise Error("tls: " + op + " failed: connection closed or reset")
+        raise Error("tls: " + op + " failed: " + String(ErrNo(e)))
+
+    def _flush(mut self, op: StaticString) raises -> Bool:
+        """`_send_pending`; `False` when the socket is full."""
+        var e = self._send_pending()
+        if e == 0:
+            return True
+        if e == ErrNo.EAGAIN.value:
+            return False
+        self._fail(op, e)
+        return False
+
     def _need_memory(self, op: StaticString) raises:
-        if self._rbio == 0:
+        if self._fd >= 0:
             raise Error("tls: " + op + " is for sessions made without fd=")
 
     def _begin(self, op: StaticString) raises:
@@ -373,4 +501,19 @@ struct TlsSession(Movable):
             msg += "connection closed or reset"
         else:
             msg += "SSL error " + String(err)
+        _ = self._send_pending()  # the alert that tells the peer why
         raise Error(msg)
+
+
+def _no_sigpipe(fd: c_int) raises:
+    """macOS: see `_MSG_NOSIGNAL`."""
+    comptime if CompilationTarget.is_macos():
+        comptime SOL_SOCKET: c_int = 0xFFFF
+        comptime SO_NOSIGPIPE: c_int = 0x1022
+        var on: c_int = 1
+        if (
+            libc.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, Pointer(to=on), 4)
+            != 0
+        ):
+            # It also fails when the peer has already gone.
+            raise Error("tls: cannot use the socket: " + String(get_errno()))

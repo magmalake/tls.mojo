@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 (not released yet)
+
+- Removed `ignore_sigpipe()`: it is no longer needed. A session with `fd` sends
+  and receives itself, so a peer that has gone away is an error, whatever the
+  program does with `SIGPIPE`. `fd` must now be a socket, and a session reads
+  ahead from it.
+- New dependency: libc, for the declarations of the C socket functions.
+- Calling `close()` again after it returned 0 does nothing.
+
 ## 0.1.1 (2026-12-30)
 
 - `ignore_sigpipe()` declares `signal` as libc.mojo does. A program that called

@@ -6,4 +6,4 @@
 """
 
 from .context import TLS_1_2, TLS_1_3, TlsAcceptor, TlsConnector
-from .session import TLS_WANT_READ, TLS_WANT_WRITE, TlsSession, ignore_sigpipe
+from .session import TLS_WANT_READ, TLS_WANT_WRITE, TlsSession
