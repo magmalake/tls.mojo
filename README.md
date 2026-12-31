@@ -105,8 +105,13 @@ All settings are keyword arguments.
 - **Sockets:** `fd` must be a socket. The session never closes it. A peer that
   has gone away is an error, never a `SIGPIPE` that ends the program; on macOS
   the session sets `SO_NOSIGPIPE` on the socket for that.
-- **Reading ahead:** a session takes what the socket has, up to 16.5 KB at a
-  time. Don't read from the socket yourself while a session uses it.
+- **Reading ahead:** a session takes what the socket has, usually up to 16.5 KB
+  at a time and up to 66 KB during a large transfer. Don't read from the socket
+  yourself while a session uses it.
+- **Finding OpenSSL:** it is loaded from `$CONDA_PREFIX/lib`, next to the
+  program, `../lib` from there, or where the dynamic linker looks, in that
+  order. To ship a program outside its environment, put `libssl` and `libcrypto`
+  next to it.
 - **Threads:** connectors and acceptors can be shared. Use a session from one
   thread at a time.
 - **Not included:** revocation checks (CRL, OCSP), choosing a certificate by
