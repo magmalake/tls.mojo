@@ -274,7 +274,9 @@ def test_blocking_sockets() raises:
     for _ in range(20):
         var sent = 0
         while sent < len(data):
-            var n = c.write(Span(data)[sent:])
+            # Small enough that the echo can't fill both sockets' buffers,
+            # with each side blocked in a write.
+            var n = c.write(Span(data)[sent : min(sent + 16384, len(data))])
             assert_true(n > 0)
             # Read it back before the next piece.
             var got = 0

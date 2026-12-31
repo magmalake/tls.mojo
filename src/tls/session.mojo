@@ -24,6 +24,10 @@ comptime _MAX_IO = 1 << 30
 comptime _RECEIVE = 16384 + 512
 """Bytes to ask the socket for at a time: about one full TLS record."""
 
+comptime _SEND_BATCH = 4 * 16384
+"""How much one `write` encrypts before sending. OpenSSL makes records of at
+most 16 KB, and a system call for each is slow."""
+
 comptime _MSG_NOSIGNAL: c_int = 0 if CompilationTarget.is_macos() else 0x4000
 """Linux: per call, a peer that is gone is an error and not a `SIGPIPE`, which
 would end the process. macOS sets `SO_NOSIGPIPE` on the socket instead."""
@@ -237,7 +241,7 @@ struct TlsSession(Movable):
                 return want
 
     def write(mut self, data: Span[UInt8, _]) raises -> Int:
-        """Encrypt and send bytes from `data`, possibly not all of them.
+        """Encrypt and send bytes from `data`, at most 64 KB in one call.
 
         Returns:
             The number of bytes taken (0 only if `data` is empty), else
@@ -254,19 +258,23 @@ struct TlsSession(Movable):
         self._begin("write", sends=True)
         if not self._flush("write"):
             return TLS_WANT_WRITE
-        while self._taken == 0:
-            var rc = self._ctx[].lib.SSL_write(
-                self._ssl,
-                Int(data.unsafe_ptr()),
-                c_int(min(len(data), _MAX_IO)),
-            )
-            if rc <= 0:
+        if self._taken == 0:
+            var size = min(len(data), _SEND_BATCH)
+            while self._taken < size:
+                var rc = self._ctx[].lib.SSL_write(
+                    self._ssl,
+                    Int(data.unsafe_ptr()) + self._taken,
+                    c_int(size - self._taken),
+                )
+                if rc > 0:
+                    self._done = True
+                    self._taken += Int(rc)
+                    continue
+                if self._taken > 0:
+                    break  # send that; the next call reports what is wrong
                 var want = self._wait("write", rc)
                 if want != 0:
                     return want
-                continue
-            self._done = True
-            self._taken = Int(rc)
             # Report the bytes only once they are with the socket, so that
             # there is nothing left to flush after the last write.
             if not self._flush("write"):
