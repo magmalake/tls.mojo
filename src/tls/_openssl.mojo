@@ -140,6 +140,7 @@ struct OpenSsl(Movable):
     var SSL_new: def(CPtr) thin abi("C") -> CPtr
     var SSL_free: def(CPtr) thin abi("C") -> None
     var SSL_set_bio: def(CPtr, CPtr, CPtr) thin abi("C") -> None
+    var SSL_has_pending: def(CPtr) thin abi("C") -> c_int
     var SSL_set0_rbio: def(CPtr, CPtr) thin abi("C") -> None
     var SSL_ctrl: def(CPtr, c_int, Int, CPtr) thin abi("C") -> Int
     var SSL_set1_host: def(CPtr, CPtr) thin abi("C") -> c_int
@@ -234,6 +235,9 @@ struct OpenSsl(Movable):
         self.SSL_new = _sym[type_of(self.SSL_new)](s, "SSL_new")
         self.SSL_free = _sym[type_of(self.SSL_free)](s, "SSL_free")
         self.SSL_set_bio = _sym[type_of(self.SSL_set_bio)](s, "SSL_set_bio")
+        self.SSL_has_pending = _sym[type_of(self.SSL_has_pending)](
+            s, "SSL_has_pending"
+        )
         self.SSL_set0_rbio = _sym[type_of(self.SSL_set0_rbio)](
             s, "SSL_set0_rbio"
         )

@@ -27,6 +27,10 @@ comptime _RECEIVE = 16384 + 512
 comptime _RECEIVE_BULK = 4 * _RECEIVE
 """And once it has filled that, for fewer system calls."""
 
+comptime _SMALL = 4096 + 256
+"""Fewer bytes than this are cheaper to copy than to save copying: a record of
+up to 4 KB."""
+
 comptime _SEND_BATCH = 4 * 16384
 """How much one `write` encrypts before sending. OpenSSL makes records of at
 most 16 KB, and a system call for each is slow."""
@@ -67,8 +71,13 @@ struct TlsSession(Movable):
     var _fd: c_int
     """-1 for a memory session."""
     var _in: List[UInt8]
-    """What `_receive` read last, which `_rbio` then reads from; empty for a
-    memory session."""
+    """What `_receive` read last; empty for a memory session."""
+    var _in_place: Bool
+    """`_rbio` reads from `_in`, and can't be written to."""
+    var _scrap: List[UInt8]
+    """Where `_send_pending` puts bytes it is done with; empty until needed."""
+    var _starved: Bool
+    """OpenSSL has used all it was given, so a read needs the socket first."""
     var _bulk: Bool
     """The socket filled `_in` last time."""
     var _sent: Int
@@ -162,6 +171,9 @@ struct TlsSession(Movable):
         self._wbio = 0
         self._fd = -1
         self._in = List[UInt8]()
+        self._in_place = False
+        self._scrap = List[UInt8]()
+        self._starved = False
         self._bulk = False
         self._sent = 0
         self._taken = 0
@@ -229,6 +241,11 @@ struct TlsSession(Movable):
         if len(buf) == 0:
             return 0
         self._begin("read")
+        if self._starved:
+            # OpenSSL would only say that it needs more.
+            _ = self._send_pending()
+            if not self._receive("read"):
+                return TLS_WANT_READ
         while True:
             ref lib = self._ctx[].lib
             var rc = lib.SSL_read(
@@ -236,6 +253,11 @@ struct TlsSession(Movable):
             )
             if rc > 0:
                 self._done = True
+                self._starved = (
+                    self._fd >= 0
+                    and lib.BIO_ctrl_pending(self._rbio) == 0
+                    and lib.SSL_has_pending(self._ssl) == 0
+                )
                 # Reading can produce a reply, such as a key update's. What
                 # doesn't fit goes out with the next call, and a peer that is
                 # gone shows there.
@@ -438,7 +460,16 @@ struct TlsSession(Movable):
                     continue
                 return e.value
             self._sent += Int(n)
-        _ = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_RESET, 0, 0)
+        if size < _SMALL:
+            # A reset would zero all the memory the BIO has, which is 64 KB
+            # once there was a large write.
+            if len(self._scrap) == 0:
+                self._scrap = List[UInt8](length=_SMALL, fill=0)
+            _ = lib.BIO_read(
+                self._wbio, Int(self._scrap.unsafe_ptr()), c_int(size)
+            )
+        else:
+            _ = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_RESET, 0, 0)
         self._sent = 0
         return 0
 
@@ -454,30 +485,39 @@ struct TlsSession(Movable):
                 self._fd, self._in.unsafe_ptr(), c_size_t(len(self._in)), 0
             )
             if n > 0:
-                self._read_from_in(c_int(n))
+                self._give(Int(n))
+                self._starved = False
                 return True
             if n == 0:
+                self._starved = False
                 self._feed_eof()
                 return True
             var e = get_errno()
             if e == ErrNo.EAGAIN:
+                self._starved = True
                 return False
             if e != ErrNo.EINTR:
                 self._failed = True
                 self._fail(op, e.value)
 
-    def _read_from_in(mut self, n: c_int) raises:
-        """Make the first `n` bytes of `_in` what OpenSSL reads next, without
-        copying them."""
+    def _give(mut self, n: Int) raises:
+        """Make the first `n` bytes of `_in` what OpenSSL reads next."""
+        self._bulk = n == len(self._in)
         ref lib = self._ctx[].lib
-        var bio = lib.BIO_new_mem_buf(Int(self._in.unsafe_ptr()), n)
-        if bio == 0:
-            raise Error("tls: BIO_new_mem_buf failed: " + lib.errors())
-        # When it is empty: "try again", not the end of the connection.
-        _ = lib.BIO_ctrl(bio, ossl.BIO_C_SET_BUF_MEM_EOF_RETURN, -1, 0)
-        lib.SSL_set0_rbio(self._ssl, bio)  # frees the previous one
-        self._rbio = bio
-        self._bulk = Int(n) == len(self._in)
+        var in_place = n >= _SMALL
+        if in_place or self._in_place:
+            var bio = lib.BIO_new_mem_buf(
+                Int(self._in.unsafe_ptr()), c_int(n)
+            ) if in_place else lib.BIO_new(lib.BIO_s_mem())
+            if bio == 0:
+                raise Error("tls: BIO_new failed: " + lib.errors())
+            # When it is empty: "try again", not the end of the connection.
+            _ = lib.BIO_ctrl(bio, ossl.BIO_C_SET_BUF_MEM_EOF_RETURN, -1, 0)
+            lib.SSL_set0_rbio(self._ssl, bio)  # frees the previous one
+            self._rbio = bio
+            self._in_place = in_place
+        if not in_place:
+            self._feed(Int(self._in.unsafe_ptr()), n)
 
     def _wait(mut self, op: StaticString, rc: c_int) raises -> Int:
         """After a call that returned `rc`: 0 to make it again now, else what
