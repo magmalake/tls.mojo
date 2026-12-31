@@ -1,6 +1,6 @@
 # tls.mojo
 
-[![CI](https://github.com/magmalake/tls.mojo/actions/workflows/ci.yml/badge.svg)](https://github.com/magmalake/tls.mojo/actions/workflows/ci.yml)
+[![Mojo Forge](https://img.shields.io/badge/Mojo_Forge-tls-0ea5e9)](https://prefix.dev/channels/mojo-forge/packages/tls) [![CI](https://github.com/magmalake/tls.mojo/actions/workflows/ci.yml/badge.svg)](https://github.com/magmalake/tls.mojo/actions/workflows/ci.yml)
 
 Part of [**magmalake**](https://magmalake.org): data lake building blocks in Mojo.
 
@@ -15,17 +15,11 @@ it fits an event loop, a thread or a plain blocking program.
 
 ## Install
 
-Not on [Mojo Forge](https://forge.mojolang.org) yet. Until then, in a pixi project
-(`preview = ["pixi-build"]` in `[workspace]`):
+From [Mojo Forge](https://forge.mojolang.org), in a pixi project:
 
-```toml
-[workspace]
-channels = ["https://conda.modular.com/max", "conda-forge"]
-preview = ["pixi-build"]
-
-[dependencies]
-mojo = "==1.3.0"
-tls = { git = "https://github.com/magmalake/tls.mojo", branch = "main" }
+```sh
+pixi workspace channel add https://conda.modular.com/max https://forge.mojolang.org
+pixi add "mojo==1.3.0" "https://forge.mojolang.org::tls"
 ```
 
 It brings in `openssl` 3.5 or later (below 4) and its CA certificates. It is
