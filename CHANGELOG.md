@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 (2026-12-31)
+
+- Less overhead for each message sent over a socket: it goes out from a buffer
+  that OpenSSL doesn't zero every time. Round trips of 4 KB and 16 KB had become
+  slower with 0.2.1 than with OpenSSL's own socket calls; this wins back about
+  half of that, and large transfers are faster too.
+
 ## 0.2.1 (2026-12-30)
 
 - After a `write` fails because the peer stopped receiving, `read` still returns
