@@ -9,6 +9,7 @@ The functions are called through pointers rather than `external_call`, so
 nothing here can clash with another library's declaration of the same symbol.
 """
 
+import libc
 from std.ffi import (
     RTLD,
     CStringSpan,
@@ -19,7 +20,7 @@ from std.ffi import (
 )
 from std.memory import Pointer
 from std.os import getenv
-from std.os.path import exists
+from std.os.path import dirname, exists, realpath
 from std.sys.info import CompilationTarget
 
 # Constants from ssl.h, tls1.h, bio.h and x509v3.h.
@@ -65,32 +66,72 @@ def c_string(addr: CPtr) -> String:
     )
 
 
-def _open(file: String) raises -> OwnedDLHandle:
-    """Open `$CONDA_PREFIX/lib/<file>`, else let the dynamic linker find it.
+def _executable_dir() -> String:
+    """The running program's directory, symlinks resolved; "" if unknown."""
+    try:
+        comptime if CompilationTarget.is_macos():
+            var buf = List[UInt8](length=4096, fill=0)
+            var size = List[UInt32](length=1, fill=4095)
+            if (
+                libc.ns_get_executable_path(buf.unsafe_ptr(), size.unsafe_ptr())
+                != 0
+            ):
+                return String()
+            var n = 0
+            while n < len(buf) and buf[n] != 0:
+                n += 1
+            return dirname(realpath(String(unsafe_from_utf8=Span(buf)[:n])))
+        else:
+            return dirname(realpath("/proc/self/exe"))
+    except:
+        return String()
 
-    The linker looks on the binary's rpath, which `mojo build` points at the
-    environment it built in, then in the system directories.
+
+def _candidates(file: String, prefix: String, exe: String) -> List[String]:
+    """Where to look for `file`, in order. See `_open`."""
+    var out = List[String]()
+    if prefix.startswith("/"):
+        out.append(String(prefix, "/lib/", file))
+    if exe.startswith("/"):
+        out.append(String(exe, "/", file))
+        out.append(String(dirname(exe), "/lib/", file))
+    out.append(file)
+    return out^
+
+
+def _open(file: String) raises -> OwnedDLHandle:
+    """Open the first of these that loads:
+
+    1. `$CONDA_PREFIX/lib/<file>`.
+    2. `<file>` next to the program, then in `../lib` from there: a program
+       shipped together with its libraries.
+    3. What the dynamic linker finds: it looks on the binary's rpath, which
+       `mojo build` points at the environment it built in, then in the system
+       directories.
     """
     # `NODELETE`: the function pointers must stay valid for the life of the
     # process. Mojo destroys a handle after its last visible use, and calling
     # a function pointer taken from it isn't one.
     comptime flags = default_rtld | RTLD.NODELETE
-    var prefix = getenv("CONDA_PREFIX", "")
-    if prefix.startswith("/"):
-        var path = prefix + "/lib/" + file
-        if exists(path):
+    var last = String()
+    for path in _candidates(
+        file, getenv("CONDA_PREFIX", ""), _executable_dir()
+    ):
+        if path.startswith("/") and not exists(path):
+            continue
+        try:
             return OwnedDLHandle(path, flags)
-    try:
-        return OwnedDLHandle(file, flags)
-    except e:
-        raise Error(
-            "tls: cannot load "
-            + file
-            + ". Install OpenSSL 3.5 or later (`pixi add openssl`), and run"
-            " with `pixi run` or set CONDA_PREFIX to that environment. ("
-            + String(e)
-            + ")"
-        )
+        except e:
+            last = String(e)
+    raise Error(
+        "tls: cannot load "
+        + file
+        + ". Install OpenSSL 3.5 or later (`pixi add openssl`), and run"
+        " with `pixi run`, set CONDA_PREFIX to that environment, or put the"
+        " library next to the program. ("
+        + last
+        + ")"
+    )
 
 
 def _sym[

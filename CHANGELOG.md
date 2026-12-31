@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3 (2026-12-31)
+
+- OpenSSL is also looked for next to the program and in `../lib` from there,
+  after `$CONDA_PREFIX/lib` and before the dynamic linker's own search. A
+  program shipped together with its libraries didn't find them, or used the
+  system's.
+
 ## 0.2.2 (2026-12-31)
 
 - Less overhead for each message sent over a socket: it goes out from a buffer
