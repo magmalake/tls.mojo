@@ -148,6 +148,20 @@ def test_memory_calls_are_refused() raises:
     _ = fds^
 
 
+def _handler(sig: c_int) abi("C") -> None:
+    pass
+
+
+def test_ignore_sigpipe_beside_libc() raises:
+    """The declaration of `signal` below is libc.mojo's: a program can hold only
+    one, so with another in `ignore_sigpipe` this file doesn't build."""
+    ignore_sigpipe()
+    var handler: def(c_int) thin abi("C") -> None = _handler
+    var before = external_call["signal", Int](c_int(13), handler)
+    ignore_sigpipe()
+    assert_equal(before, 1)  # SIG_IGN
+
+
 def main() raises:
     ignore_sigpipe()
     TestSuite.discover_tests[__functions_in_module()]().run()

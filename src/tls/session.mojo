@@ -27,8 +27,15 @@ def ignore_sigpipe():
     start. Sessions that work in memory don't need it.
     """
     comptime SIGPIPE: c_int = 13
-    comptime SIG_IGN = 1
-    _ = external_call["signal", Int](SIGPIPE, SIG_IGN)
+    # SIG_IGN is the address 1. It is passed as a function pointer because a
+    # program can declare `signal` only one way, and that is how libc.mojo does.
+    var ignore = 1
+    _ = external_call["signal", Int](
+        SIGPIPE,
+        Pointer(to=ignore).unsafe_bitcast[
+            def(c_int) thin abi("C") -> None
+        ]()[],
+    )
 
 
 struct TlsSession(Movable):
