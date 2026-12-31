@@ -35,6 +35,11 @@ comptime _SEND_BATCH = 4 * 16384
 """How much one `write` encrypts before sending. OpenSSL makes records of at
 most 16 KB, and a system call for each is slow."""
 
+comptime _OUT = 4 * _RECEIVE
+"""Room for all that one `write` encrypts (a record adds well under 512 bytes).
+OpenSSL then never holds back part of a record, which `close` after an
+abandoned `write` relies on."""
+
 comptime _MSG_NOSIGNAL: c_int = 0 if CompilationTarget.is_macos() else 0x4000
 """Linux: per call, a peer that is gone is an error and not a `SIGPIPE`, which
 would end the process. macOS sets `SO_NOSIGPIPE` on the socket instead."""
@@ -68,20 +73,23 @@ struct TlsSession(Movable):
     """What OpenSSL reads from and writes to: memory buffers owned by `_ssl`.
     With a descriptor, `_receive` and `_send_pending` move the bytes, because
     OpenSSL's own socket writes can raise `SIGPIPE`."""
+    var _out: Int
+    """With a descriptor: the other end of `_wbio`, owned by this session. The
+    two are a pair around a ring buffer, which can be sent from in place and,
+    unlike a memory BIO, is not zeroed each time it is emptied."""
+    var _at: List[Int]
+    """Where OpenSSL puts a pointer into that buffer. On the heap for the same
+    reason as in `alpn`."""
     var _fd: c_int
     """-1 for a memory session."""
     var _in: List[UInt8]
     """What `_receive` read last; empty for a memory session."""
     var _in_place: Bool
     """`_rbio` reads from `_in`, and can't be written to."""
-    var _scrap: List[UInt8]
-    """Where `_send_pending` puts bytes it is done with; empty until needed."""
     var _starved: Bool
     """OpenSSL has used all it was given, so a read needs the socket first."""
     var _bulk: Bool
     """The socket filled `_in` last time."""
-    var _sent: Int
-    """How much of `_wbio` the socket has taken."""
     var _taken: Int
     """Bytes of an unfinished `write`: encrypted, but not all sent."""
     var _closing: Bool
@@ -172,10 +180,10 @@ struct TlsSession(Movable):
         self._fd = -1
         self._in = List[UInt8]()
         self._in_place = False
-        self._scrap = List[UInt8]()
+        self._out = 0
+        self._at = List[Int]()
         self._starved = False
         self._bulk = False
-        self._sent = 0
         self._taken = 0
         self._closing = False
         self._done = False
@@ -187,7 +195,16 @@ struct TlsSession(Movable):
         if self._ssl == 0:
             raise Error("tls: SSL_new failed: " + lib.errors())
         var r = lib.BIO_new(lib.BIO_s_mem())
-        var w = lib.BIO_new(lib.BIO_s_mem())
+        var w = 0
+        if fd:
+            self._at = [0, 0]
+            var at = Int(self._at.unsafe_ptr())
+            # The other direction is not used: 1 byte.
+            if lib.BIO_new_bio_pair(at, _OUT, at + 8, 1) == 1:
+                w = self._at[0]
+                self._out = self._at[1]
+        else:
+            w = lib.BIO_new(lib.BIO_s_mem())
         if r == 0 or w == 0:
             _ = lib.BIO_free(r)
             _ = lib.BIO_free(w)
@@ -203,6 +220,8 @@ struct TlsSession(Movable):
     def __deinit__(deinit self):
         if self._ssl != 0:
             self._ctx[].lib.SSL_free(self._ssl)
+        if self._out != 0:
+            _ = self._ctx[].lib.BIO_free(self._out)
 
     # ── the connection ───────────────────────────────────────────────────
 
@@ -435,43 +454,25 @@ struct TlsSession(Movable):
         if self._fd < 0:
             return 0
         ref lib = self._ctx[].lib
-        var size = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_INFO, 0, 0)
-        if size == 0:
-            return 0
-        # On the heap for the same reason as in `alpn`.
-        var at: List[Int] = [0]
-        _ = lib.BIO_ctrl(
-            self._wbio, ossl.BIO_CTRL_INFO, 0, Int(at.unsafe_ptr())
-        )
-        var data = at[0]
-        _ = at^
-        while self._sent < size:
+        while True:
+            var at = Int(self._at.unsafe_ptr())
+            var size = lib.BIO_nread0(self._out, at)
+            if size <= 0:
+                return 0
             var n = libc.send(
                 self._fd,
                 Pointer[UInt8, ImmUnsafeUntrackedOrigin](
-                    unsafe_from_address=data + self._sent
+                    unsafe_from_address=self._at[0]
                 ),
-                c_size_t(size - self._sent),
+                c_size_t(size),
                 _MSG_NOSIGNAL,
             )
-            if n < 0:
-                var e = get_errno()
-                if e == ErrNo.EINTR:
-                    continue
+            if n >= 0:
+                _ = lib.BIO_nread(self._out, at, c_int(n))
+                continue
+            var e = get_errno()
+            if e != ErrNo.EINTR:
                 return e.value
-            self._sent += Int(n)
-        if size < _SMALL:
-            # A reset would zero all the memory the BIO has, which is 64 KB
-            # once there was a large write.
-            if len(self._scrap) == 0:
-                self._scrap = List[UInt8](length=_SMALL, fill=0)
-            _ = lib.BIO_read(
-                self._wbio, Int(self._scrap.unsafe_ptr()), c_int(size)
-            )
-        else:
-            _ = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_RESET, 0, 0)
-        self._sent = 0
-        return 0
 
     def _receive(mut self, op: StaticString) raises -> Bool:
         """Pass on what the socket has; `False` when it has nothing yet.
@@ -523,8 +524,11 @@ struct TlsSession(Movable):
         """After a call that returned `rc`: 0 to make it again now, else what
         the caller has to wait for."""
         var want = self._retry(op, rc)
-        if self._fd < 0 or want != TLS_WANT_READ:
+        if self._fd < 0 or want == 0:
             return want
+        if want == TLS_WANT_WRITE:
+            # `_out` is full: OpenSSL can go on once some of it is sent.
+            return 0 if self._flush(op) else TLS_WANT_WRITE
         # First send, on a blocking socket too: during a handshake the peer
         # won't answer what it hasn't received.
         if self._done:

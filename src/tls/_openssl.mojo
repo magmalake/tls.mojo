@@ -45,8 +45,6 @@ comptime TLS1_2_VERSION: Int = 0x0303
 comptime TLS1_3_VERSION: Int = 0x0304
 comptime X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: UInt32 = 0x4
 comptime BIO_C_SET_BUF_MEM_EOF_RETURN: c_int = 130
-comptime BIO_CTRL_RESET: c_int = 1
-comptime BIO_CTRL_INFO: c_int = 3
 
 comptime CPtr = Int
 """A C pointer, passed as its address."""
@@ -167,6 +165,9 @@ struct OpenSsl(Movable):
     var BIO_s_mem: def() thin abi("C") -> CPtr
     var BIO_new: def(CPtr) thin abi("C") -> CPtr
     var BIO_new_mem_buf: def(CPtr, c_int) thin abi("C") -> CPtr
+    var BIO_new_bio_pair: def(CPtr, Int, CPtr, Int) thin abi("C") -> c_int
+    var BIO_nread0: def(CPtr, CPtr) thin abi("C") -> c_int
+    var BIO_nread: def(CPtr, CPtr, c_int) thin abi("C") -> c_int
     var BIO_free: def(CPtr) thin abi("C") -> c_int
     var BIO_read: def(CPtr, CPtr, c_int) thin abi("C") -> c_int
     var BIO_write: def(CPtr, CPtr, c_int) thin abi("C") -> c_int
@@ -304,6 +305,11 @@ struct OpenSsl(Movable):
         self.BIO_new_mem_buf = _sym[type_of(self.BIO_new_mem_buf)](
             c, "BIO_new_mem_buf"
         )
+        self.BIO_new_bio_pair = _sym[type_of(self.BIO_new_bio_pair)](
+            c, "BIO_new_bio_pair"
+        )
+        self.BIO_nread0 = _sym[type_of(self.BIO_nread0)](c, "BIO_nread0")
+        self.BIO_nread = _sym[type_of(self.BIO_nread)](c, "BIO_nread")
         self.BIO_free = _sym[type_of(self.BIO_free)](c, "BIO_free")
         self.BIO_read = _sym[type_of(self.BIO_read)](c, "BIO_read")
         self.BIO_write = _sym[type_of(self.BIO_write)](c, "BIO_write")
