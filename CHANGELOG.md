@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (2026-12-30)
+
+- After a `write` fails because the peer stopped receiving, `read` still returns
+  what it sent before. It raised "read after an earlier failure", which hid a
+  server's early answer to a large upload.
+
 ## 0.2.0 (2026-12-30)
 
 - Removed `ignore_sigpipe()`: it is no longer needed. A session with `fd` sends

@@ -70,6 +70,9 @@ struct TlsSession(Movable):
     var _done: Bool
     var _failed: Bool
     """After a fatal error OpenSSL allows no more calls on the connection."""
+    var _unsendable: Bool
+    """The socket takes no more bytes. What the peer sent before it went away
+    can still be read."""
 
     def __init__(
         out self,
@@ -154,6 +157,7 @@ struct TlsSession(Movable):
         self._closing = False
         self._done = False
         self._failed = False
+        self._unsendable = False
         ref lib = ctx[].lib
         lib.ERR_clear_error()
         self._ssl = lib.SSL_new(ctx[].ctx)
@@ -188,7 +192,7 @@ struct TlsSession(Movable):
         Raises:
             If it fails, for example because the certificate isn't trusted.
         """
-        self._begin("handshake")
+        self._begin("handshake", sends=True)
         while not self._done:
             var rc = self._ctx[].lib.SSL_do_handshake(self._ssl)
             if rc == 1:
@@ -241,11 +245,13 @@ struct TlsSession(Movable):
             the same bytes; they may be at a different address.
 
         Raises:
-            If the connection fails.
+            If the connection fails. If that is because the peer stopped
+            receiving, `read` still returns what it sent before, such as a
+            server's reason for refusing a large upload.
         """
         if len(data) == 0:
             return 0
-        self._begin("write")
+        self._begin("write", sends=True)
         if not self._flush("write"):
             return TLS_WANT_WRITE
         while self._taken == 0:
@@ -280,7 +286,7 @@ struct TlsSession(Movable):
             0 once the message is sent, else `TLS_WANT_READ` or
             `TLS_WANT_WRITE`.
         """
-        if self._failed or not self._done:
+        if self._failed or self._unsendable or not self._done:
             return 0
         self._begin("close")
         if not self._flush("close"):
@@ -435,6 +441,7 @@ struct TlsSession(Movable):
             if e == ErrNo.EAGAIN:
                 return False
             if e != ErrNo.EINTR:
+                self._failed = True
                 self._fail(op, e.value)
 
     def _wait(mut self, op: StaticString, rc: c_int) raises -> Int:
@@ -452,7 +459,6 @@ struct TlsSession(Movable):
         return 0 if self._receive(op) else TLS_WANT_READ
 
     def _fail(mut self, op: StaticString, e: c_int) raises:
-        self._failed = True
         if e in (ErrNo.EPIPE.value, ErrNo.ECONNRESET.value):
             raise Error("tls: " + op + " failed: connection closed or reset")
         raise Error("tls: " + op + " failed: " + String(ErrNo(e)))
@@ -464,6 +470,8 @@ struct TlsSession(Movable):
             return True
         if e == ErrNo.EAGAIN.value:
             return False
+        self._unsendable = True
+        self._failed = not self._done
         self._fail(op, e)
         return False
 
@@ -471,8 +479,8 @@ struct TlsSession(Movable):
         if self._fd >= 0:
             raise Error("tls: " + op + " is for sessions made without fd=")
 
-    def _begin(self, op: StaticString) raises:
-        if self._failed:
+    def _begin(self, op: StaticString, *, sends: Bool = False) raises:
+        if self._failed or (sends and self._unsendable):
             raise Error("tls: " + op + " after an earlier failure")
         # A leftover entry would make `SSL_get_error` misread the next result.
         self._ctx[].lib.ERR_clear_error()
