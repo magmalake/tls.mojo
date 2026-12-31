@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (not released yet)
+## 0.2.0 (2026-12-30)
 
 - Removed `ignore_sigpipe()`: it is no longer needed. A session with `fd` sends
   and receives itself, so a peer that has gone away is an error, whatever the
