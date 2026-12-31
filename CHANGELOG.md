@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.1 (2026-12-30)
+
+- After a `write` fails because the peer stopped receiving, `read` still returns
+  what it sent before. It raised "read after an earlier failure", which hid a
+  server's early answer to a large upload.
+- `write` takes up to 64 KB in one call and sends it with one system call. It
+  made one for each 16 KB, which was slower.
+- Faster reads: large ones go to OpenSSL without a copy, up to 66 KB at a time
+  once data arrives that fast, and small ones take fewer OpenSSL calls.
+
 ## 0.2.0 (2026-12-30)
 
 - Removed `ignore_sigpipe()`: it is no longer needed. A session with `fd` sends

@@ -56,5 +56,19 @@ jobs:
       - name: Unit tests
         run: pixi run --locked test
 
+      # The manifest has libc by git, so that packages that use this one by git
+      # need no extra channel. The published package takes it from Mojo Forge.
+      - name: Use libc from Mojo Forge
+        run: |
+          python3 - <<'PY'
+          import re
+          s = open("pixi.toml").read()
+          s, n = re.subn(r'^libc = \{ git = .*\}$', 'libc = ">=0.1.3,<0.2"', s, flags=re.M)
+          assert n == 3, "libc"
+          s, n = re.subn(r'(?m)^(channels = \[.*)\]$', r'\1, "https://forge.mojolang.org"]', s, count=1)
+          assert n == 1, "channels"
+          open("pixi.toml", "w").write(s)
+          PY
+
       - name: Build and publish
         run: pixi publish --target-channel https://prefix.dev/mojo-forge --generate-attestation

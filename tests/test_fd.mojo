@@ -172,6 +172,26 @@ def test_writing_to_a_dropped_socket_is_an_error() raises:
     _ = fds^
 
 
+def test_reading_after_a_failed_write() raises:
+    """A server can answer and hang up before it has the whole request."""
+    var fds = Sockets()
+    var p = connect(fds)
+    assert_equal(p[1].write("denied".as_bytes()), 6)
+    fds.close_b()
+    with assert_raises(contains="write failed: connection closed or reset"):
+        for _ in range(3):
+            _ = p[0].write("hello".as_bytes())
+    with assert_raises(contains="after an earlier failure"):
+        _ = p[0].write("hello".as_bytes())
+    var buf = List[UInt8](length=64, fill=0)
+    assert_equal(p[0].read(buf), 6)
+    assert_equal(String(from_utf8=Span(buf)[:6]), "denied")
+    assert_equal(p[0].close(), 0)
+    with assert_raises(contains="read failed"):
+        _ = p[0].read(buf)
+    _ = fds^
+
+
 def test_handshake_with_a_dropped_socket_is_an_error() raises:
     var fds = Sockets()
     var c = TlsSession(
@@ -254,7 +274,9 @@ def test_blocking_sockets() raises:
     for _ in range(20):
         var sent = 0
         while sent < len(data):
-            var n = c.write(Span(data)[sent:])
+            # Small enough that the echo can't fill both sockets' buffers,
+            # with each side blocked in a write.
+            var n = c.write(Span(data)[sent : min(sent + 16384, len(data))])
             assert_true(n > 0)
             # Read it back before the next piece.
             var got = 0

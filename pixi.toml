@@ -1,16 +1,16 @@
 [workspace]
 name = "tls"
-version = "0.2.0"
+version = "0.2.1"
 authors = ["Marius S <39998+winding-lines@users.noreply.github.com>"]
 description = "TLS 1.2 and 1.3 for Mojo, client and server, over the OpenSSL library. No C shim, no runtime."
 license = "Apache-2.0"
 preview = ["pixi-build"]
-channels = ["https://conda.modular.com/max", "conda-forge", "https://forge.mojolang.org"]
+channels = ["https://conda.modular.com/max", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
 mojo = "==1.3.0"
-libc = ">=0.1.3,<0.2"
+libc = { git = "https://github.com/magmalake/libc.mojo", rev = "b45deb4b678e0a38c4a07da2bac9bcc454733395" }
 # The long-term-support series, and the oldest this library accepts.
 openssl = "3.5.*"
 
@@ -22,7 +22,7 @@ https-get = "mojo run -I src examples/https_get.mojo"
 # ── pixi-build: consumable as a pixi source dependency ──────────────────────
 [package]
 name = "tls"
-version = "0.2.0"
+version = "0.2.1"
 description = "TLS 1.2 and 1.3 for Mojo, client and server, over the OpenSSL library. No C shim, no runtime."
 repository = "https://github.com/magmalake/tls.mojo"
 license = "Apache-2.0"
@@ -40,14 +40,14 @@ format = "precompiled"
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0"
-libc = ">=0.1.3,<0.2"
+libc = { git = "https://github.com/magmalake/libc.mojo", rev = "b45deb4b678e0a38c4a07da2bac9bcc454733395" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
 
 [package.run-dependencies]
 mojo-compiler = "==1.3.0"
-libc = ">=0.1.3,<0.2"
+libc = { git = "https://github.com/magmalake/libc.mojo", rev = "b45deb4b678e0a38c4a07da2bac9bcc454733395" }
 # Loaded at run time (src/tls/_openssl.mojo). Below 4 because the Mojo 1.3
 # packages need Python, and conda-forge's Python needs OpenSSL below 4.
 openssl = ">=3.5,<4"

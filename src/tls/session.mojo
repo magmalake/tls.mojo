@@ -22,7 +22,18 @@ comptime _MAX_IO = 1 << 30
 
 
 comptime _RECEIVE = 16384 + 512
-"""Bytes to ask the socket for at a time: about one full TLS record."""
+"""Bytes to ask the socket for at first: about one full TLS record."""
+
+comptime _RECEIVE_BULK = 4 * _RECEIVE
+"""And once it has filled that, for fewer system calls."""
+
+comptime _SMALL = 4096 + 256
+"""Fewer bytes than this are cheaper to copy than to save copying: a record of
+up to 4 KB."""
+
+comptime _SEND_BATCH = 4 * 16384
+"""How much one `write` encrypts before sending. OpenSSL makes records of at
+most 16 KB, and a system call for each is slow."""
 
 comptime _MSG_NOSIGNAL: c_int = 0 if CompilationTarget.is_macos() else 0x4000
 """Linux: per call, a peer that is gone is an error and not a `SIGPIPE`, which
@@ -60,7 +71,15 @@ struct TlsSession(Movable):
     var _fd: c_int
     """-1 for a memory session."""
     var _in: List[UInt8]
-    """Where `_receive` reads to; empty for a memory session."""
+    """What `_receive` read last; empty for a memory session."""
+    var _in_place: Bool
+    """`_rbio` reads from `_in`, and can't be written to."""
+    var _scrap: List[UInt8]
+    """Where `_send_pending` puts bytes it is done with; empty until needed."""
+    var _starved: Bool
+    """OpenSSL has used all it was given, so a read needs the socket first."""
+    var _bulk: Bool
+    """The socket filled `_in` last time."""
     var _sent: Int
     """How much of `_wbio` the socket has taken."""
     var _taken: Int
@@ -70,6 +89,9 @@ struct TlsSession(Movable):
     var _done: Bool
     var _failed: Bool
     """After a fatal error OpenSSL allows no more calls on the connection."""
+    var _unsendable: Bool
+    """The socket takes no more bytes. What the peer sent before it went away
+    can still be read."""
 
     def __init__(
         out self,
@@ -149,11 +171,16 @@ struct TlsSession(Movable):
         self._wbio = 0
         self._fd = -1
         self._in = List[UInt8]()
+        self._in_place = False
+        self._scrap = List[UInt8]()
+        self._starved = False
+        self._bulk = False
         self._sent = 0
         self._taken = 0
         self._closing = False
         self._done = False
         self._failed = False
+        self._unsendable = False
         ref lib = ctx[].lib
         lib.ERR_clear_error()
         self._ssl = lib.SSL_new(ctx[].ctx)
@@ -188,7 +215,7 @@ struct TlsSession(Movable):
         Raises:
             If it fails, for example because the certificate isn't trusted.
         """
-        self._begin("handshake")
+        self._begin("handshake", sends=True)
         while not self._done:
             var rc = self._ctx[].lib.SSL_do_handshake(self._ssl)
             if rc == 1:
@@ -214,6 +241,11 @@ struct TlsSession(Movable):
         if len(buf) == 0:
             return 0
         self._begin("read")
+        if self._starved:
+            # OpenSSL would only say that it needs more.
+            _ = self._send_pending()
+            if not self._receive("read"):
+                return TLS_WANT_READ
         while True:
             ref lib = self._ctx[].lib
             var rc = lib.SSL_read(
@@ -221,6 +253,11 @@ struct TlsSession(Movable):
             )
             if rc > 0:
                 self._done = True
+                self._starved = (
+                    self._fd >= 0
+                    and lib.BIO_ctrl_pending(self._rbio) == 0
+                    and lib.SSL_has_pending(self._ssl) == 0
+                )
                 # Reading can produce a reply, such as a key update's. What
                 # doesn't fit goes out with the next call, and a peer that is
                 # gone shows there.
@@ -233,7 +270,7 @@ struct TlsSession(Movable):
                 return want
 
     def write(mut self, data: Span[UInt8, _]) raises -> Int:
-        """Encrypt and send bytes from `data`, possibly not all of them.
+        """Encrypt and send bytes from `data`, at most 64 KB in one call.
 
         Returns:
             The number of bytes taken (0 only if `data` is empty), else
@@ -241,26 +278,32 @@ struct TlsSession(Movable):
             the same bytes; they may be at a different address.
 
         Raises:
-            If the connection fails.
+            If the connection fails. If that is because the peer stopped
+            receiving, `read` still returns what it sent before, such as a
+            server's reason for refusing a large upload.
         """
         if len(data) == 0:
             return 0
-        self._begin("write")
+        self._begin("write", sends=True)
         if not self._flush("write"):
             return TLS_WANT_WRITE
-        while self._taken == 0:
-            var rc = self._ctx[].lib.SSL_write(
-                self._ssl,
-                Int(data.unsafe_ptr()),
-                c_int(min(len(data), _MAX_IO)),
-            )
-            if rc <= 0:
+        if self._taken == 0:
+            var size = min(len(data), _SEND_BATCH)
+            while self._taken < size:
+                var rc = self._ctx[].lib.SSL_write(
+                    self._ssl,
+                    Int(data.unsafe_ptr()) + self._taken,
+                    c_int(size - self._taken),
+                )
+                if rc > 0:
+                    self._done = True
+                    self._taken += Int(rc)
+                    continue
+                if self._taken > 0:
+                    break  # send that; the next call reports what is wrong
                 var want = self._wait("write", rc)
                 if want != 0:
                     return want
-                continue
-            self._done = True
-            self._taken = Int(rc)
             # Report the bytes only once they are with the socket, so that
             # there is nothing left to flush after the last write.
             if not self._flush("write"):
@@ -280,7 +323,7 @@ struct TlsSession(Movable):
             0 once the message is sent, else `TLS_WANT_READ` or
             `TLS_WANT_WRITE`.
         """
-        if self._failed or not self._done:
+        if self._failed or self._unsendable or not self._done:
             return 0
         self._begin("close")
         if not self._flush("close"):
@@ -392,9 +435,12 @@ struct TlsSession(Movable):
         if self._fd < 0:
             return 0
         ref lib = self._ctx[].lib
+        var size = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_INFO, 0, 0)
+        if size == 0:
+            return 0
         # On the heap for the same reason as in `alpn`.
         var at: List[Int] = [0]
-        var size = lib.BIO_ctrl(
+        _ = lib.BIO_ctrl(
             self._wbio, ossl.BIO_CTRL_INFO, 0, Int(at.unsafe_ptr())
         )
         var data = at[0]
@@ -414,28 +460,64 @@ struct TlsSession(Movable):
                     continue
                 return e.value
             self._sent += Int(n)
-        if size > 0:
+        if size < _SMALL:
+            # A reset would zero all the memory the BIO has, which is 64 KB
+            # once there was a large write.
+            if len(self._scrap) == 0:
+                self._scrap = List[UInt8](length=_SMALL, fill=0)
+            _ = lib.BIO_read(
+                self._wbio, Int(self._scrap.unsafe_ptr()), c_int(size)
+            )
+        else:
             _ = lib.BIO_ctrl(self._wbio, ossl.BIO_CTRL_RESET, 0, 0)
-            self._sent = 0
+        self._sent = 0
         return 0
 
     def _receive(mut self, op: StaticString) raises -> Bool:
-        """Pass on what the socket has; `False` when it has nothing yet."""
+        """Pass on what the socket has; `False` when it has nothing yet.
+
+        Only for when OpenSSL wants to read: it has emptied `_rbio` then, so
+        `_in` is free to use again."""
         while True:
+            if self._bulk and len(self._in) < _RECEIVE_BULK:
+                self._in = List[UInt8](length=_RECEIVE_BULK, fill=0)
             var n = libc.recv(
                 self._fd, self._in.unsafe_ptr(), c_size_t(len(self._in)), 0
             )
             if n > 0:
-                self._feed(Int(self._in.unsafe_ptr()), Int(n))
+                self._give(Int(n))
+                self._starved = False
                 return True
             if n == 0:
+                self._starved = False
                 self._feed_eof()
                 return True
             var e = get_errno()
             if e == ErrNo.EAGAIN:
+                self._starved = True
                 return False
             if e != ErrNo.EINTR:
+                self._failed = True
                 self._fail(op, e.value)
+
+    def _give(mut self, n: Int) raises:
+        """Make the first `n` bytes of `_in` what OpenSSL reads next."""
+        self._bulk = n == len(self._in)
+        ref lib = self._ctx[].lib
+        var in_place = n >= _SMALL
+        if in_place or self._in_place:
+            var bio = lib.BIO_new_mem_buf(
+                Int(self._in.unsafe_ptr()), c_int(n)
+            ) if in_place else lib.BIO_new(lib.BIO_s_mem())
+            if bio == 0:
+                raise Error("tls: BIO_new failed: " + lib.errors())
+            # When it is empty: "try again", not the end of the connection.
+            _ = lib.BIO_ctrl(bio, ossl.BIO_C_SET_BUF_MEM_EOF_RETURN, -1, 0)
+            lib.SSL_set0_rbio(self._ssl, bio)  # frees the previous one
+            self._rbio = bio
+            self._in_place = in_place
+        if not in_place:
+            self._feed(Int(self._in.unsafe_ptr()), n)
 
     def _wait(mut self, op: StaticString, rc: c_int) raises -> Int:
         """After a call that returned `rc`: 0 to make it again now, else what
@@ -452,7 +534,6 @@ struct TlsSession(Movable):
         return 0 if self._receive(op) else TLS_WANT_READ
 
     def _fail(mut self, op: StaticString, e: c_int) raises:
-        self._failed = True
         if e in (ErrNo.EPIPE.value, ErrNo.ECONNRESET.value):
             raise Error("tls: " + op + " failed: connection closed or reset")
         raise Error("tls: " + op + " failed: " + String(ErrNo(e)))
@@ -464,6 +545,8 @@ struct TlsSession(Movable):
             return True
         if e == ErrNo.EAGAIN.value:
             return False
+        self._unsendable = True
+        self._failed = not self._done
         self._fail(op, e)
         return False
 
@@ -471,8 +554,8 @@ struct TlsSession(Movable):
         if self._fd >= 0:
             raise Error("tls: " + op + " is for sessions made without fd=")
 
-    def _begin(self, op: StaticString) raises:
-        if self._failed:
+    def _begin(self, op: StaticString, *, sends: Bool = False) raises:
+        if self._failed or (sends and self._unsendable):
             raise Error("tls: " + op + " after an earlier failure")
         # A leftover entry would make `SSL_get_error` misread the next result.
         self._ctx[].lib.ERR_clear_error()
