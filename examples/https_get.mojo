@@ -2,15 +2,16 @@
 
     pixi run https-get example.com            # host [port [ca-file]]
 
-Mojo's standard library has no sockets, so this calls the C ones itself.
+Mojo's standard library has no sockets, so this calls the C ones, through libc.
 """
 
-from std.ffi import c_int, external_call
+from std.ffi import c_int
 from std.memory import Pointer
 from std.sys import argv
 from std.sys.info import CompilationTarget
 
-from tls import TlsConnector, TlsSession, ignore_sigpipe
+import libc
+from tls import TlsConnector, TlsSession
 
 
 def tcp_connect(host: String, port: String) raises -> Int:
@@ -20,8 +21,8 @@ def tcp_connect(host: String, port: String) raises -> Int:
     var list = 0
     var h = host
     var p = port
-    var rc = external_call["getaddrinfo", c_int](
-        h.as_c_string_span().ptr(),
+    var rc = libc.getaddrinfo(
+        h.as_c_string_span(),
         p.as_c_string_span().ptr(),
         hints.unsafe_ptr(),
         Pointer(to=list),
@@ -39,21 +40,24 @@ def tcp_connect(host: String, port: String) raises -> Int:
         var words = Pointer[Int, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=ai
         )
-        fd = external_call["socket", c_int](
+        fd = libc.socket(
             ints.unsafe_offset(1)[],
             ints.unsafe_offset(2)[],
             ints.unsafe_offset(3)[],
         )
-        if fd >= 0 and (
-            external_call["connect", c_int](
-                fd, words.unsafe_offset(addr_at)[], ints.unsafe_offset(4)[]
-            )
-            != 0
+        var addr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_from_address=words.unsafe_offset(addr_at)[]
+        )
+        if (
+            fd >= 0
+            and libc.connect(fd, addr, UInt32(ints.unsafe_offset(4)[])) != 0
         ):
-            _ = external_call["close", c_int](fd)
+            _ = libc.close(fd)
             fd = -1
         ai = words.unsafe_offset(5)[]
-    external_call["freeaddrinfo", NoneType](list)
+    libc.freeaddrinfo(
+        Pointer[UInt8, MutUnsafeUntrackedOrigin](unsafe_from_address=list)
+    )
     if fd < 0:
         raise Error("cannot connect to " + host)
     return Int(fd)
@@ -92,9 +96,8 @@ def main() raises:
     var host = String(args[1]) if len(args) > 1 else String("example.com")
     var port = String(args[2]) if len(args) > 2 else String("443")
     var ca_file = String(args[3]) if len(args) > 3 else String("")
-    ignore_sigpipe()
     var fd = tcp_connect(host, port)
     try:
         fetch(fd, host, ca_file)
     finally:
-        _ = external_call["close", c_int](c_int(fd))
+        _ = libc.close(c_int(fd))

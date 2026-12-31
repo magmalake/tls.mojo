@@ -2,7 +2,7 @@
 
 Every entry point is a plain C function with fixed arguments, so no C or C++
 layer is needed. The macros in OpenSSL's headers (`SSL_set_tlsext_host_name`,
-`SSL_CTX_set_min_proto_version`, `BIO_set_mem_eof_return`) are written out as
+`SSL_CTX_set_min_proto_version`, `BIO_get_mem_data`) are written out as
 the `*_ctrl` calls they expand to.
 
 The functions are called through pointers rather than `external_call`, so
@@ -45,6 +45,8 @@ comptime TLS1_2_VERSION: Int = 0x0303
 comptime TLS1_3_VERSION: Int = 0x0304
 comptime X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: UInt32 = 0x4
 comptime BIO_C_SET_BUF_MEM_EOF_RETURN: c_int = 130
+comptime BIO_CTRL_RESET: c_int = 1
+comptime BIO_CTRL_INFO: c_int = 3
 
 comptime CPtr = Int
 """A C pointer, passed as its address."""
@@ -137,7 +139,6 @@ struct OpenSsl(Movable):
     ) thin abi("C") -> c_int
     var SSL_new: def(CPtr) thin abi("C") -> CPtr
     var SSL_free: def(CPtr) thin abi("C") -> None
-    var SSL_set_fd: def(CPtr, c_int) thin abi("C") -> c_int
     var SSL_set_bio: def(CPtr, CPtr, CPtr) thin abi("C") -> None
     var SSL_ctrl: def(CPtr, c_int, Int, CPtr) thin abi("C") -> Int
     var SSL_set1_host: def(CPtr, CPtr) thin abi("C") -> c_int
@@ -230,7 +231,6 @@ struct OpenSsl(Movable):
         )
         self.SSL_new = _sym[type_of(self.SSL_new)](s, "SSL_new")
         self.SSL_free = _sym[type_of(self.SSL_free)](s, "SSL_free")
-        self.SSL_set_fd = _sym[type_of(self.SSL_set_fd)](s, "SSL_set_fd")
         self.SSL_set_bio = _sym[type_of(self.SSL_set_bio)](s, "SSL_set_bio")
         self.SSL_ctrl = _sym[type_of(self.SSL_ctrl)](s, "SSL_ctrl")
         self.SSL_set1_host = _sym[type_of(self.SSL_set1_host)](

@@ -22,7 +22,9 @@ pixi workspace channel add https://conda.modular.com/max https://forge.mojolang.
 pixi add "mojo==1.3.0" "https://forge.mojolang.org::tls"
 ```
 
-It brings in `openssl` 3.5 or later (below 4) and its CA certificates. It is
+It brings in `openssl` 3.5 or later (below 4) and its CA certificates, and
+[libc](https://github.com/magmalake/libc.mojo), which declares the C socket
+functions so that they don't clash with other libraries' declarations. It is
 tested on macOS (Apple silicon) and Linux (x86-64).
 
 ## Use
@@ -30,9 +32,8 @@ tested on macOS (Apple silicon) and Linux (x86-64).
 A client on a connected socket `fd`:
 
 ```mojo
-from tls import TlsConnector, TlsSession, ignore_sigpipe
+from tls import TlsConnector, TlsSession
 
-ignore_sigpipe()                                # once, at the start of the program
 var connector = TlsConnector(alpn=["http/1.1"])  # make one, reuse it
 var tls = TlsSession(connector, "example.com", fd=fd)
 _ = tls.handshake()                             # raises if the certificate is bad
@@ -57,7 +58,7 @@ var tls = TlsSession(acceptor, fd=accepted_fd)
 non-blocking socket they return `TLS_WANT_READ` or `TLS_WANT_WRITE` when they
 can't go on: wait for that on the descriptor, then make the same call again.
 Keep calling `read` until it says `TLS_WANT_READ` before you wait, because
-OpenSSL may hold data that the descriptor no longer shows.
+the session may hold data that the descriptor no longer shows.
 
 ### Without a socket
 
@@ -83,7 +84,6 @@ Call `feed_eof()` when the peer closes the transport.
 | `handshake()`, `read(buf)`, `write(data)`, `close()` | the connection |
 | `feed(data)`, `feed_eof()`, `take_output()` | sessions without `fd` |
 | `version()`, `cipher()`, `alpn()`, `server_name()` | what was agreed |
-| `ignore_sigpipe()` | see below |
 
 All settings are keyword arguments.
 
@@ -102,9 +102,11 @@ All settings are keyword arguments.
 
 ## What to know
 
-- **`SIGPIPE`:** with `fd`, OpenSSL writes in a way that ends the process if the
-  peer has gone away, even during a `read`. Call `ignore_sigpipe()` at the
-  start of the program.
+- **Sockets:** `fd` must be a socket. The session never closes it. A peer that
+  has gone away is an error, never a `SIGPIPE` that ends the program; on macOS
+  the session sets `SO_NOSIGPIPE` on the socket for that.
+- **Reading ahead:** a session takes what the socket has, up to 16.5 KB at a
+  time. Don't read from the socket yourself while a session uses it.
 - **Threads:** connectors and acceptors can be shared. Use a session from one
   thread at a time.
 - **Not included:** revocation checks (CRL, OCSP), choosing a certificate by
